@@ -41,10 +41,12 @@ type User struct {
 // Room хранит данные комнаты. Перед жеребьёвкой сервер должен сравнить
 // OwnerID с ID вошедшего пользователя и проверить, что Drawn ещё равно false.
 type Room struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	OwnerID string `json:"id_user_main"`
-	Drawn   bool   `json:"drawn"`
+	Budget     int64  `json:"budget"`      // Целая сумма на один подарок. Ноль означает, что бюджет не задан.
+	InviteCode string `json:"invite_code"` // Короткое приглашение, независимое от внутреннего ID.
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	OwnerID    string `json:"id_user_main"`
+	Drawn      bool   `json:"drawn"`
 }
 
 // UserRoom описывает участие одного пользователя в одной комнате.
@@ -93,6 +95,8 @@ CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires_at);
 -- id_user_main ссылается на создателя комнаты. Он может быть организатором
 -- без участия в игре. Значение drawn равно 0 до жеребьёвки и 1 после неё.
 CREATE TABLE IF NOT EXISTS rooms (
+    budget INTEGER NOT NULL DEFAULT 0 CHECK(budget >= 0),
+    invite_code TEXT NOT NULL CHECK(length(invite_code) = 6),
     id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL,
     id_user_main TEXT NOT NULL REFERENCES users(id),
@@ -136,8 +140,9 @@ const (
 
 	// Создание комнаты. Третий параметр — Room.OwnerID. Для drawn сработает DEFAULT 0.
 	insertRoomSQL = `
-		INSERT INTO rooms (id, name, id_user_main)
-		VALUES (?, ?, ?)
+		INSERT INTO rooms (id, name, id_user_main, budget, invite_code)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(invite_code) DO NOTHING
 	`
 
 	// Вступление в комнату. Передаём UserRoom.RoomID и UserRoom.UserID.
@@ -194,9 +199,101 @@ func NewDB(dbFile string) (*DB, error) {
 		return nil, fmt.Errorf("создание таблиц в %q: %w", dbFile, err)
 	}
 
+	if err := migrateRooms(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("обновление комнат: %w", err)
+	}
+
 	// Передаём готовое подключение нашей структуре DB. Второе значение nil
 	// означает, что все команды создания таблиц выполнены успешно.
 	return &DB{db: db}, nil
+}
+
+// Шесть символов из 32 вариантов. Исключили 0, 1, I и O, чтобы код
+// было проще переписать. Случайные байты дают равные шансы всем символам.
+const inviteAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+func newInviteCode() string {
+	var code [6]byte
+	rand.Read(code[:])
+	for i, b := range code {
+		code[i] = inviteAlphabet[int(b)%len(inviteAlphabet)]
+	}
+	return string(code[:])
+}
+
+// CREATE TABLE IF NOT EXISTS не изменяет ранее созданную таблицу.
+// Добавляем только недостающие столбцы и заполняем коды в одной транзакции.
+// При повторном запуске существующие коды и бюджеты остаются прежними.
+func migrateRooms(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var budget, code bool
+	err = tx.QueryRow(`
+		SELECT EXISTS(SELECT 1 FROM pragma_table_info('rooms') WHERE name = 'budget'),
+		       EXISTS(SELECT 1 FROM pragma_table_info('rooms') WHERE name = 'invite_code')
+	`).Scan(&budget, &code)
+	if err != nil {
+		return err
+	}
+	if !budget {
+		if _, err := tx.Exec("ALTER TABLE rooms ADD COLUMN budget INTEGER NOT NULL DEFAULT 0 CHECK(budget >= 0)"); err != nil {
+			return err
+		}
+	}
+	if !code {
+		if _, err := tx.Exec("ALTER TABLE rooms ADD COLUMN invite_code TEXT CHECK(length(invite_code) = 6)"); err != nil {
+			return err
+		}
+	}
+
+	// До заполнения старых комнат индекс допускает несколько NULL.
+	// Уникальность выданных кодов проверяет сама SQLite.
+	if _, err := tx.Exec("CREATE UNIQUE INDEX IF NOT EXISTS rooms_invite_code ON rooms(invite_code)"); err != nil {
+		return err
+	}
+	for {
+		var id string
+		err := tx.QueryRow("SELECT id FROM rooms WHERE invite_code IS NULL LIMIT 1").Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		// В случае совпадения с уже выданным кодом пробуем другой.
+		_, err = assignCode(func(code string) (sql.Result, error) {
+			return tx.Exec("UPDATE OR IGNORE rooms SET invite_code = ? WHERE id = ?", code, id)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// Вставка новой комнаты и обновление старой возвращают 0 изменённых строк
+// при совпадении кода. Любую ошибку базы возвращаем сразу.
+func assignCode(write func(string) (sql.Result, error)) (string, error) {
+	for attempt := 0; attempt < 10; attempt++ {
+		code := newInviteCode()
+		result, err := write(code)
+		if err != nil {
+			return "", err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return "", err
+		}
+		if n == 1 {
+			return code, nil
+		}
+	}
+	return "", errors.New("не удалось подобрать свободный код приглашения")
 }
 
 // Эти ошибки помогут HTTP-обработчику отличить неверные данные
@@ -307,6 +404,9 @@ func (d *DB) Login(ctx context.Context, login, password string) (User, error) {
 // Ошибки, по которым сервер сможет отличить неверные данные, отсутствие
 // доступа и конфликт с текущим состоянием игры. Проверяем их через errors.Is.
 var (
+	ErrInvalidBudget  = errors.New("бюджет не может быть отрицательным")
+	ErrInvalidCode    = errors.New("введите шесть символов кода приглашения")
+	ErrMemberNotFound = errors.New("участник не найден в этой комнате")
 	ErrEmptyRoomName  = errors.New("укажите название комнаты")
 	ErrRoomNotFound   = errors.New("комната не найдена")
 	ErrAlreadyDrawn   = errors.New("жеребьёвка уже состоялась")
@@ -319,18 +419,25 @@ var (
 
 // 7.1. CreateRoom создаёт комнату. Сервер берёт ownerID из сессии
 // вошедшего пользователя. Если организатор хочет играть, он вызывает JoinRoom.
-func (d *DB) CreateRoom(ctx context.Context, name, ownerID string) (Room, error) {
+func (d *DB) CreateRoom(ctx context.Context, name, ownerID string, budget int64) (Room, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return Room{}, ErrEmptyRoomName
 	}
 
-	// ID генерируем в Go. Для Drawn нулевое значение bool (false)
-	// соответствует значению DEFAULT 0 в таблице rooms.
-	room := Room{ID: rand.Text(), Name: name, OwnerID: ownerID}
-	if _, err := d.db.ExecContext(ctx, insertRoomSQL, room.ID, room.Name, room.OwnerID); err != nil {
+	if budget < 0 {
+		return Room{}, ErrInvalidBudget
+	}
+	// Ссылки и связи в базе используют длинный ID. Для приглашения
+	// выдаём короткий код, который можно набрать вручную.
+	room := Room{ID: rand.Text(), Name: name, OwnerID: ownerID, Budget: budget}
+	code, err := assignCode(func(code string) (sql.Result, error) {
+		return d.db.ExecContext(ctx, insertRoomSQL, room.ID, room.Name, room.OwnerID, room.Budget, code)
+	})
+	if err != nil {
 		return Room{}, fmt.Errorf("создание комнаты: %w", err)
 	}
+	room.InviteCode = code
 	return room, nil
 }
 
@@ -381,28 +488,111 @@ func (d *DB) JoinRoom(ctx context.Context, roomID, userID string) (UserRoom, err
 	return member, nil
 }
 
-// Participant содержит только сведения для списка организатора.
+// GetRoom открывает карточку комнаты только организатору и участникам.
+// Одно чтение проверяет доступ и получает актуальное состояние комнаты.
+func (d *DB) GetRoom(ctx context.Context, roomID, userID string) (Room, error) {
+	var r Room
+	var joined bool
+	err := d.db.QueryRowContext(ctx, `
+		SELECT id, name, id_user_main, drawn, budget, invite_code,
+		       EXISTS(SELECT 1 FROM userrooms WHERE id_room = rooms.id AND id_user_client = ?)
+		FROM rooms WHERE id = ?
+	`, userID, roomID).Scan(&r.ID, &r.Name, &r.OwnerID, &r.Drawn, &r.Budget, &r.InviteCode, &joined)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Room{}, ErrRoomNotFound
+	}
+	if err != nil {
+		return Room{}, fmt.Errorf("чтение комнаты: %w", err)
+	}
+	if !joined && r.OwnerID != userID {
+		return Room{}, ErrNotParticipant
+	}
+	return r, nil
+}
+
+// JoinByCode переводит приглашение во внутренний ID комнаты. Дальше
+// применяем те же проверки, что и при вступлении по прямой ссылке.
+func (d *DB) JoinByCode(ctx context.Context, code, userID string) (UserRoom, error) {
+	code = strings.ToUpper(strings.TrimSpace(code))
+	if len(code) != 6 {
+		return UserRoom{}, ErrInvalidCode
+	}
+	for _, ch := range code {
+		if !strings.ContainsRune(inviteAlphabet, ch) {
+			return UserRoom{}, ErrInvalidCode
+		}
+	}
+	var roomID string
+	err := d.db.QueryRowContext(ctx, "SELECT id FROM rooms WHERE invite_code = ?", code).Scan(&roomID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return UserRoom{}, ErrRoomNotFound
+	}
+	if err != nil {
+		return UserRoom{}, fmt.Errorf("поиск приглашения: %w", err)
+	}
+	return d.JoinRoom(ctx, roomID, userID)
+}
+
+// RemoveParticipant обслуживает два действия. Каждый может выйти сам,
+// но удалить другого участника вправе только организатор. Выход организатора
+// из игры сохраняет его права владельца комнаты.
+func (d *DB) RemoveParticipant(ctx context.Context, roomID, actorID, targetID string) error {
+	tx, err := d.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var owner string
+	var drawn bool
+	err = tx.QueryRowContext(ctx, "SELECT id_user_main, drawn FROM rooms WHERE id = ?", roomID).Scan(&owner, &drawn)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrRoomNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if actorID != targetID && actorID != owner {
+		return ErrNotOwner
+	}
+	if drawn {
+		return ErrAlreadyDrawn
+	}
+
+	// Ограничение по двум ID оставляет нетронутыми другие игры пользователя.
+	// Участие и анкета удаляются вместе. При повторном вступлении анкета пустая.
+	result, err := tx.ExecContext(ctx, "DELETE FROM userrooms WHERE id_room = ? AND id_user_client = ?", roomID, targetID)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrMemberNotFound
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM ancets WHERE id_room = ? AND id_user = ?", roomID, targetID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Организатору нужны ID и логин, чтобы различать участников без анкет.
+// Остальным участникам показываем только имена и готовность анкет.
 // Пока анкеты нет, Name пустое. Пожелания и получатели остаются в базе.
 type Participant struct {
-	UserID   string `json:"id_user"`
-	Login    string `json:"login"`
+	UserID   string `json:"id_user,omitempty"`
+	Login    string `json:"login,omitempty"`
 	Name     string `json:"name"`
 	HasAncet bool   `json:"has_ancet"`
 }
 
-// 7.3. GetParticipants показывает создателю, кто вступил и кто заполнил анкету.
+// 7.3. GetParticipants доступен организатору и участникам комнаты.
 // userID во всех этих методах сервер должен брать из проверенной сессии.
 func (d *DB) GetParticipants(ctx context.Context, roomID, userID string) ([]Participant, error) {
-	var ownerID string
-	err := d.db.QueryRowContext(ctx, "SELECT id_user_main FROM rooms WHERE id = ?", roomID).Scan(&ownerID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrRoomNotFound
-	}
+	room, err := d.GetRoom(ctx, roomID, userID)
 	if err != nil {
-		return nil, fmt.Errorf("поиск организатора: %w", err)
-	}
-	if ownerID != userID {
-		return nil, ErrNotOwner
+		return nil, err
 	}
 
 	// JOIN находит логин, а LEFT JOIN оставляет в списке даже тех, у кого
@@ -429,6 +619,9 @@ func (d *DB) GetParticipants(ctx context.Context, roomID, userID string) ([]Part
 		var m Participant
 		if err := rows.Scan(&m.UserID, &m.Login, &m.Name, &m.HasAncet); err != nil {
 			return nil, fmt.Errorf("чтение участника: %w", err)
+		}
+		if room.OwnerID != userID {
+			m.Login, m.UserID = "", ""
 		}
 		members = append(members, m)
 	}
@@ -518,7 +711,7 @@ func (d *DB) GetUserRooms(ctx context.Context, userID string) ([]Room, error) {
 	// Для каждой комнаты проверяем два условия. Оба знака ? получают
 	// один и тот же ID. Второе поле сортировки различает одноимённые комнаты.
 	const query = `
-		SELECT r.id, r.name, r.id_user_main, r.drawn
+		SELECT r.id, r.name, r.id_user_main, r.drawn, r.budget, r.invite_code
 		FROM rooms AS r
 		WHERE r.id_user_main = ? OR EXISTS (
 			SELECT 1 FROM userrooms AS m
@@ -535,7 +728,7 @@ func (d *DB) GetUserRooms(ctx context.Context, userID string) ([]Room, error) {
 	rooms := make([]Room, 0)
 	for rows.Next() {
 		var room Room
-		if err := rows.Scan(&room.ID, &room.Name, &room.OwnerID, &room.Drawn); err != nil {
+		if err := rows.Scan(&room.ID, &room.Name, &room.OwnerID, &room.Drawn, &room.Budget, &room.InviteCode); err != nil {
 			return nil, fmt.Errorf("чтение комнаты: %w", err)
 		}
 		rooms = append(rooms, room)
@@ -763,6 +956,17 @@ func (d *DB) CreateSession(ctx context.Context, userID string, expires time.Time
 		return "", fmt.Errorf("создание сессии: %w", err)
 	}
 	return token, nil
+}
+
+// CurrentUser восстанавливает профиль по проверенному ID сессии.
+// Для ответа /api/me нужны только ID и логин.
+func (d *DB) CurrentUser(ctx context.Context, userID string) (User, error) {
+	var user User
+	err := d.db.QueryRowContext(ctx, "SELECT id, login FROM users WHERE id = ?", userID).Scan(&user.ID, &user.Login)
+	if errors.Is(err, sql.ErrNoRows) {
+		return User{}, ErrInvalidSession
+	}
+	return user, err
 }
 
 // SessionUser возвращает владельца действующего токена для middleware.

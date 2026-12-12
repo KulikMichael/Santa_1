@@ -72,12 +72,17 @@ func newRouter(db *DB) *gin.Engine {
 	public.POST("/login", a.login)
 	private := public.Group("", a.requireSession)
 	private.POST("/logout", a.logout)
+	private.GET("/me", a.me)
+	private.POST("/rooms/join", a.joinByCode)
 	private.GET("/rooms", a.rooms)
 	private.POST("/rooms", a.createRoom)
 
 	// :id — параметр пути. Например, в /api/rooms/abc/join он равен "abc".
 	room := private.Group("/rooms/:id")
+	room.GET("", a.room)
 	room.POST("/join", a.joinRoom)
+	room.DELETE("/leave", a.leave)
+	room.DELETE("/participants/:userID", a.removeParticipant)
 	room.GET("/participants", a.participants)
 	room.GET("/ancet", a.ancet)
 	room.PUT("/ancet", a.saveAncet)
@@ -165,15 +170,27 @@ func (a *api) logout(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-// 9.4. Создателя берём из сессии. В запросе нужно только название комнаты.
+// При обновлении страницы фронтенд передаёт сохранённый Bearer-токен.
+// Middleware проверяет срок сессии до чтения профиля.
+func (a *api) me(c *gin.Context) {
+	user, err := a.db.CurrentUser(c.Request.Context(), c.GetString("userID"))
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"user": user})
+}
+
+// 9.4. Создателя берём из сессии. Старые клиенты могут не указывать бюджет.
 func (a *api) createRoom(c *gin.Context) {
 	var input struct {
-		Name string `json:"name"`
+		Budget int64  `json:"budget"`
+		Name   string `json:"name"`
 	}
 	if !readJSON(c, &input) {
 		return
 	}
-	room, err := a.db.CreateRoom(c.Request.Context(), input.Name, c.GetString("userID"))
+	room, err := a.db.CreateRoom(c.Request.Context(), input.Name, c.GetString("userID"), input.Budget)
 	if err != nil {
 		writeError(c, err)
 		return
@@ -191,6 +208,51 @@ func (a *api) rooms(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"rooms": rooms})
 }
 
+// Карточка комнаты доступна по постоянной ссылке после вступления.
+func (a *api) room(c *gin.Context) {
+	room, err := a.db.GetRoom(c.Request.Context(), c.Param("id"), c.GetString("userID"))
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"room": room})
+}
+
+// При вступлении по коду клиент получает participant.id_room для перехода в комнату.
+func (a *api) joinByCode(c *gin.Context) {
+	var input struct {
+		Code string `json:"invite_code"`
+	}
+	if !readJSON(c, &input) {
+		return
+	}
+	member, err := a.db.JoinByCode(c.Request.Context(), input.Code, c.GetString("userID"))
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"participant": member})
+}
+
+// При выходе ID пользователя берём только из сессии.
+func (a *api) leave(c *gin.Context) {
+	userID := c.GetString("userID")
+	if err := a.db.RemoveParticipant(c.Request.Context(), c.Param("id"), userID, userID); err != nil {
+		writeError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+// При удалении другого участника проверяем права в транзакции в store.go.
+func (a *api) removeParticipant(c *gin.Context) {
+	if err := a.db.RemoveParticipant(c.Request.Context(), c.Param("id"), c.GetString("userID"), c.Param("userID")); err != nil {
+		writeError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
 // Участник получает ID комнаты от организатора. Вступить можно только за себя.
 func (a *api) joinRoom(c *gin.Context) {
 	member, err := a.db.JoinRoom(c.Request.Context(), c.Param("id"), c.GetString("userID"))
@@ -201,7 +263,7 @@ func (a *api) joinRoom(c *gin.Context) {
 	c.JSON(http.StatusCreated, gin.H{"participant": member})
 }
 
-// GetParticipants проверяет права организатора и скрывает текст пожеланий.
+// Состав ответа зависит от роли. Текст пожеланий скрыт для всех.
 func (a *api) participants(c *gin.Context) {
 	list, err := a.db.GetParticipants(c.Request.Context(), c.Param("id"), c.GetString("userID"))
 	if err != nil {
@@ -291,14 +353,14 @@ func readJSON(c *gin.Context, dest any) bool {
 func writeError(c *gin.Context, err error) {
 	var status int
 	switch {
-	case errors.Is(err, ErrEmptyLogin), errors.Is(err, ErrEmptyPassword), errors.Is(err, ErrPasswordTooLong),
+	case errors.Is(err, ErrInvalidCode), errors.Is(err, ErrInvalidBudget), errors.Is(err, ErrEmptyLogin), errors.Is(err, ErrEmptyPassword), errors.Is(err, ErrPasswordTooLong),
 		errors.Is(err, ErrEmptyRoomName), errors.Is(err, ErrEmptyAncetName), errors.Is(err, ErrEmptyAncetText):
 		status = http.StatusBadRequest
 	case errors.Is(err, ErrInvalidSession), errors.Is(err, ErrInvalidCredentials):
 		status = http.StatusUnauthorized
 	case errors.Is(err, ErrNotOwner), errors.Is(err, ErrNotParticipant):
 		status = http.StatusForbidden
-	case errors.Is(err, ErrRoomNotFound):
+	case errors.Is(err, ErrRoomNotFound), errors.Is(err, ErrMemberNotFound):
 		status = http.StatusNotFound
 	case errors.Is(err, ErrLoginTaken), errors.Is(err, ErrAlreadyJoined), errors.Is(err, ErrAlreadyDrawn),
 		errors.Is(err, ErrDrawPending), errors.Is(err, ErrMissingAncets), errors.Is(err, ErrTooFewParticipants):
