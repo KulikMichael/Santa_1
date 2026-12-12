@@ -1,0 +1,6 @@
+# Локальная база содержит учётные записи, сессии и результаты жеребьёвки.
+/santa.db
+/santa.db-journal
+/santa.db-wal
+/santa.db-shm
+/Santa_1.exe
